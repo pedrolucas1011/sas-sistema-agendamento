@@ -1,38 +1,14 @@
-from fastapi import FastAPI, HTTPException, Depends, Security, status
-from fastapi.security.api_key import APIKeyHeader
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
-from typing import List
-from datetime import datetime, timedelta
+# main.py
 import uuid
+from datetime import datetime, timedelta
+from fastapi import FastAPI, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+from database import DatabaseSingleton, UsuarioFactory, UsuarioDB, EstabelecimentoDB, ServicoDB, ProfissionalDB, AgendamentoDB
+from models import UsuarioSchema, EstabelecimentoSchema, ServicoSchema, ProfissionalSchema, AgendamentoSchema
+from security import verificar_api_key
 
-# Importações dos seus Schemas (Pydantic) e do Banco de Dados (ORM + Padrões)
-from models import (
-    Usuario, UsuarioEntrada, Estabelecimento, EstabelecimentoEntrada,
-    Servico, ServicoEntrada, Profissional, ProfissionalEntrada,
-    Agendamento, AgendamentoEntrada
-)
-from database import (
-    DatabaseSingleton, UsuarioDB, EstabelecimentoDB, 
-    ServicoDB, ProfissionalDB, AgendamentoDB, UsuarioFactory
-)
+app = FastAPI(title="Sistema de Agendamento")
 
-app = FastAPI(title="SAS - Sistema de Agendamento de Serviços", version="1.6.0")
-
-# ==========================================
-# INJEÇÃO DE DEPENDÊNCIAS (Segurança e ORM)
-# ==========================================
-
-# 1. Controle de Acesso por API-Key (Segurança)
-API_KEY_HEADER = APIKeyHeader(name="X-API-KEY", auto_error=True)
-CHAVE_SECRETA = "pl2311"
-
-def verificar_api_key(api_key: str = Security(API_KEY_HEADER)):
-    if api_key != CHAVE_SECRETA:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Acesso Negado: API-Key inválida.")
-    return api_key
-
-# 2. Provedor de Sessão do Banco de Dados (Padrão Singleton)
 def get_db():
     db = DatabaseSingleton().SessionLocal()
     try:
@@ -40,141 +16,157 @@ def get_db():
     finally:
         db.close()
 
-# Todas as rotas abaixo exigem a autenticação via X-API-KEY no Header das requisições
-PROTECTED = [Depends(verificar_api_key)]
+# --- ROTAS PÚBLICAS (Qualquer um acessa sem API-KEY) ---
 
-# ═══════════════════ USUÁRIOS ═══════════════════
+@app.post("/usuarios", status_code=201)
+def criar_usuario(dados: UsuarioSchema, db: Session = Depends(get_db)):
+    if db.query(UsuarioDB).filter(UsuarioDB.email == dados.email).first():
+        raise HTTPException(status_code=400, detail="E-mail já cadastrado.")
+    
+    novo_usuario = UsuarioFactory.criar_usuario_db(dados)
+    db.add(novo_usuario)
+    db.commit()
+    db.refresh(novo_usuario)
+    return {"id": novo_usuario.id, "nome": novo_usuario.nome, "email": novo_usuario.email}
 
-@app.post("/usuarios", response_model=Usuario, status_code=201, dependencies=PROTECTED)
-def criar_usuario(dados: UsuarioEntrada, db: Session = Depends(get_db)):
-    # Usa a Factory para instanciar a classe de banco e aplicar o Hash Bcrypt na senha
-    novo_usuario_db = UsuarioFactory.criar_usuario_db(dados)
-    try:
-        db.add(novo_usuario_db)
-        db.commit()
-        db.refresh(novo_usuario_db)
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=400, detail="E-mail ou CPF já cadastrado.")
-    return novo_usuario_db
-
-@app.get("/usuarios", response_model=List[Usuario], dependencies=PROTECTED)
+@app.get("/usuarios")
 def listar_usuarios(db: Session = Depends(get_db)):
-    return db.query(UsuarioDB).all()
+    return db.query(UsuarioDB).filter(UsuarioDB.ativo == 1).all()
 
-@app.delete("/usuarios/{id}/desativar", status_code=204, dependencies=PROTECTED)
-def desativar_usuario(id: str, db: Session = Depends(get_db)):
-    usuario = db.query(UsuarioDB).filter(UsuarioDB.id == id).first()
-    if not usuario:
-        raise HTTPException(status_code=404, detail="Utilizador não encontrado.")
-    
-    # Regra de Negócio PP02: Soft Delete (Altera ativo para 0 em vez de apagar)
-    usuario.ativo = 0
-    db.commit()
 
-# ═══════════════════ SERVIÇOS ═══════════════════
 
-@app.post("/servicos", response_model=Servico, dependencies=PROTECTED)
-def criar_servico(dados: ServicoEntrada, db: Session = Depends(get_db)):
-    novo_servico = ServicoDB(**dados.model_dump())
-    try:
-        db.add(novo_servico)
-        db.commit()
-        db.refresh(novo_servico)
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=400, detail="Erro de integridade: Verifique se o estabelecimento existe.")
-    return novo_servico
-
-@app.get("/servicos", response_model=List[Servico], dependencies=PROTECTED)
-def listar_servicos(db: Session = Depends(get_db)):
-    return db.query(ServicoDB).all()
-
-# ═══════════════════ PROFISSIONAIS ═══════════════════
-
-@app.post("/profissionais", response_model=Profissional, dependencies=PROTECTED)
-def vincular_profissional(dados: ProfissionalEntrada, db: Session = Depends(get_db)):
-    usuario = db.query(UsuarioDB).filter(UsuarioDB.id == dados.usuario_id).first()
-    
-    # Regra de Negócio PP04: Validação estrita do Cargo
-    if not usuario or usuario.cargo != "PROFISSIONAL":
-        raise HTTPException(status_code=400, detail="Usuário não encontrado ou não possui o cargo de PROFISSIONAL.")
+@app.post("/agendamentos", status_code=201)
+def criar_agendamento(dados: AgendamentoSchema, db: Session = Depends(get_db)):
+    cliente = db.query(UsuarioDB).filter(UsuarioDB.id == dados.cliente_id, UsuarioDB.ativo == 1).first()
+    if not cliente:
+        raise HTTPException(status_code=400, detail="Cliente inválido ou desativado.")
         
-    # Regra de Negócio PP03: Impedir vínculo de usuários inativos
-    if usuario.ativo == 0:
-        raise HTTPException(status_code=400, detail="Não é possível vincular um profissional desativado.")
-
-    novo_profissional = ProfissionalDB(id=str(uuid.uuid4()), ativo=1, **dados.model_dump())
-    db.add(novo_profissional)
-    db.commit()
-    db.refresh(novo_profissional)
-    return novo_profissional
-
-# ═══════════════════ AGENDAMENTOS ═══════════════════
-
-@app.post("/agendamentos", response_model=Agendamento, dependencies=PROTECTED)
-def criar_agendamento(dados: AgendamentoEntrada, db: Session = Depends(get_db)):
     servico = db.query(ServicoDB).filter(ServicoDB.id == dados.servico_id).first()
     if not servico:
-        raise HTTPException(status_code=404, detail="Serviço não encontrado.")
+        raise HTTPException(status_code=400, detail="Serviço não encontrado.")
+
+    try:
+        inicio = datetime.strptime(dados.data_hora_inicio, "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Formato de data inválido. Use AAAA-MM-DD HH:MM")
         
-    cliente = db.query(UsuarioDB).filter(UsuarioDB.id == dados.cliente_id).first()
-    # Regra de Negócio PP03: Bloqueio de Inativos
-    if not cliente or cliente.ativo == 0:
-        raise HTTPException(status_code=400, detail="Cliente inexistente ou inativo no sistema.")
+    fim = inicio + timedelta(minutes=servico.duracao_minutos)
+    str_fim = fim.strftime("%Y-%m-%d %H:%M")
 
-    # Cálculo do horário de término do atendimento
-    data_fim = dados.data_hora_inicio + timedelta(minutes=servico.duracao_minutos)
-    inicio_str = dados.data_hora_inicio.isoformat()
-    fim_str = data_fim.isoformat()
-
-    # Regra de Negócio PP06: Unicidade de Agenda (Evita duplicidade no mesmo intervalo)
-    concorrente = db.query(AgendamentoDB).filter(
-        AgendamentoDB.cliente_id == dados.cliente_id,
+    conflito = db.query(AgendamentoDB).filter(
+        AgendamentoDB.profissional_id == dados.profissional_id,
         AgendamentoDB.status == "CONFIRMADO",
-        AgendamentoDB.data_hora_inicio < fim_str,
-        AgendamentoDB.data_hora_fim > inicio_str
+        AgendamentoDB.data_hora_inicio < str_fim,
+        AgendamentoDB.data_hora_fim > dados.data_hora_inicio
     ).first()
     
-    if concorrente:
-        raise HTTPException(status_code=400, detail="O cliente já possui um agendamento confirmado neste horário.")
+    if conflito:
+        raise HTTPException(status_code=400, detail="Horário indisponível para este profissional.")
 
-    codigo_comprovante = f"SAG-{datetime.now().strftime('%Y%m%d')}-{str(uuid.uuid4())[:4].upper()}"
-    
+    comprovante = f"COMP-{uuid.uuid4().hex[:8].upper()}"
+
     novo_agendamento = AgendamentoDB(
-        id=str(uuid.uuid4()),
         cliente_id=dados.cliente_id,
         profissional_id=dados.profissional_id,
         servico_id=dados.servico_id,
         estabelecimento_id=dados.estabelecimento_id,
-        data_hora_inicio=inicio_str,
-        data_hora_fim=fim_str,
+        data_hora_inicio=dados.data_hora_inicio,
+        data_hora_fim=str_fim,
         status="CONFIRMADO",
         observacoes=dados.observacoes,
-        comprovante_codigo=codigo_comprovante
+        comprovante_codigo=comprovante
     )
-    
     db.add(novo_agendamento)
     db.commit()
     db.refresh(novo_agendamento)
     return novo_agendamento
 
-@app.patch("/agendamentos/{id}/cancelar", dependencies=PROTECTED)
+@app.patch("/agendamentos/{id}/cancelar")
 def cancelar_agendamento(id: str, db: Session = Depends(get_db)):
     agendamento = db.query(AgendamentoDB).filter(AgendamentoDB.id == id).first()
     if not agendamento:
         raise HTTPException(status_code=404, detail="Agendamento não encontrado.")
         
-    data_inicio = datetime.fromisoformat(agendamento.data_hora_inicio)
-    
-    # Regra de Negócio PP01 / Requisito PL004: Bloqueia cancelamento com menos de 2h de antecedência
-    if data_inicio < (datetime.now() + timedelta(hours=2)):
-        raise HTTPException(status_code=422, detail="Cancelamento não permitido com menos de 2h de antecedência.")
-        
-    agendamento.status = 'CANCELADO'
-    db.commit()
-    return {"mensagem": "Agendamento cancelado com sucesso"}
+    horario_agendamento = datetime.strptime(agendamento.data_hora_inicio, "%Y-%m-%d %H:%M")
+    if datetime.now() + timedelta(hours=2) > horario_agendamento:
+        raise HTTPException(status_code=400, detail="Cancelamento permitido apenas com 2h de antecedência.")
 
-@app.get("/agendamentos", response_model=List[Agendamento], dependencies=PROTECTED)
-def listar_todos_agendamentos(db: Session = Depends(get_db)):
-    return db.query(AgendamentoDB).all()    
+    agendamento.status = "CANCELADO"
+    db.commit()
+    return {"message": "Agendamento cancelado com sucesso."}
+
+
+# --- ROTAS PROTEGIDAS (Exigem X-API-KEY no Header) ---
+
+@app.patch("/usuarios/{id}/desativar", dependencies=[Depends(verificar_api_key)])
+def desativar_usuario(id: str, db: Session = Depends(get_db)):
+    usuario = db.query(UsuarioDB).filter(UsuarioDB.id == id).first()
+    if not usuario:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    usuario.ativo = 0
+    db.commit()
+    return {"message": "Usuário desativado com sucesso."}
+
+@app.post("/servicos", status_code=201, dependencies=[Depends(verificar_api_key)])
+def criar_servico(dados: ServicoSchema, db: Session = Depends(get_db)):
+    novo_servico = ServicoDB(
+        nome=dados.nome,
+        descricao=dados.descricao,
+        preco=dados.preco,
+        duracao_minutos=dados.duracao_minutos,
+        estabelecimento_id=dados.estabelecimento_id
+    )
+    db.add(novo_servico)
+    db.commit()
+    db.refresh(novo_servico)
+    return novo_servico
+
+@app.post("/profissionais", status_code=201, dependencies=[Depends(verificar_api_key)])
+def criar_profissional(dados: ProfissionalSchema, db: Session = Depends(get_db)):
+    novo_prof = ProfissionalDB(
+        usuario_id=dados.usuario_id,
+        estabelecimento_id=dados.estabelecimento_id,
+        especialidade=dados.especialidade
+    )
+    db.add(novo_prof)
+    db.commit()
+    db.refresh(novo_prof)
+    return novo_prof
+
+@app.delete("/servicos/{id}", status_code=204, dependencies=[Depends(verificar_api_key)])
+def deletar_servico(id: str, db: Session = Depends(get_db)):
+    servico = db.query(ServicoDB).filter(ServicoDB.id == id).first()
+    if not servico:
+        raise HTTPException(status_code=404, detail="Serviço não encontrado.")
+    
+    agendamento_ativo = db.query(AgendamentoDB).filter(
+        AgendamentoDB.servico_id == id, 
+        AgendamentoDB.status == "CONFIRMADO"
+    ).first()
+    
+    if agendamento_ativo:
+        raise HTTPException(
+            status_code=400, 
+            detail="Não é possível deletar um serviço que possui agendamentos confirmados."
+        )
+
+    db.delete(servico)
+    db.commit()
+    return None
+
+@app.post("/estabelecimentos", status_code=201, dependencies=[Depends(verificar_api_key)])
+def criar_estabelecimento(dados: EstabelecimentoSchema, db: Session = Depends(get_db)):
+    admin = db.query(UsuarioDB).filter(UsuarioDB.id == dados.administrador_id, UsuarioDB.ativo == 1).first()
+    if not admin:
+        raise HTTPException(status_code=400, detail="Administrador inválido ou inativo.")
+        
+    novo_est = EstabelecimentoDB(
+        nome=dados.nome,
+        descricao=dados.descricao,
+        endereco=dados.endereco,
+        administrador_id=dados.administrador_id
+    )
+    db.add(novo_est)
+    db.commit()
+    db.refresh(novo_est)
+    return novo_est
